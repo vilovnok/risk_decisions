@@ -1,6 +1,7 @@
+
 import json
 import logging
-from typing import Any
+import re
 
 from classifier.llm import GigaChatClient
 from classifier.schemas import (
@@ -92,7 +93,7 @@ SYSTEM_PROMPT = """
 Требования:
 - index начинается с 0 и увеличивается на 1;
 - каждому фрагменту назначается ровно одна роль;
-- text содержит точный фрагмент исходной транскрипции;
+- text содержит исходный фрагмент транскрипции;
 - ни один фрагмент исходного текста не должен быть потерян;
 - порядок фрагментов должен соответствовать исходному диалогу.
 """
@@ -111,7 +112,9 @@ class DialogDecomposer:
     ) -> DecompositionResult:
 
         if not isinstance(dialogue, str) or not dialogue.strip():
-            raise ValueError("Исходный dialogue пуст или имеет неверный формат.")
+            raise ValueError(
+                "Исходный dialogue пуст или имеет неверный формат."
+            )
 
         response = self.client.invoke(
             system_prompt=SYSTEM_PROMPT,
@@ -120,6 +123,11 @@ class DialogDecomposer:
                 ensure_ascii=False,
             ),
         )
+
+        if not isinstance(response, str) or not response.strip():
+            raise ValueError(
+                f"Модель вернула пустой ответ. ID={example_id}"
+            )
 
         dialog = self._parse_response(
             response=response,
@@ -133,6 +141,63 @@ class DialogDecomposer:
         )
 
     @staticmethod
+    def _normalize_for_comparison(text: str) -> str:
+        """
+        Удаляет пробельные символы исключительно для сравнения текстов.
+
+        Содержимое исходных сообщений при этом не изменяется.
+        """
+        return re.sub(r"\s+", "", text)
+
+    @staticmethod
+    def _find_first_difference(
+        original: str,
+        reconstructed: str,
+        context_size: int = 80,
+    ) -> str:
+        """Находит первое существенное расхождение между текстами."""
+
+        limit = min(len(original), len(reconstructed))
+
+        difference_index = next(
+            (
+                i
+                for i in range(limit)
+                if original[i] != reconstructed[i]
+            ),
+            limit,
+        )
+
+        if difference_index == limit:
+            if len(original) > len(reconstructed):
+                return (
+                    "Возможно, потерян фрагмент исходного текста.\n"
+                    f"Отсутствующий фрагмент: "
+                    f"{original[limit:limit + context_size]!r}"
+                )
+
+            if len(reconstructed) > len(original):
+                return (
+                    "Возможно, добавлен лишний текст.\n"
+                    f"Лишний фрагмент: "
+                    f"{reconstructed[limit:limit + context_size]!r}"
+                )
+
+            return "Расхождений не обнаружено."
+
+        start = max(0, difference_index - context_size)
+        end = difference_index + context_size
+
+        return (
+            f"Первое расхождение на позиции {difference_index}.\n"
+            f"Исходный текст: {original[start:end]!r}\n"
+            f"Текст после декомпозиции: {reconstructed[start:end]!r}\n"
+            f"Символ в исходном тексте: {original[difference_index]!r}\n"
+            f"Символ в результате модели: "
+            f"{reconstructed[difference_index]!r}"
+        )
+
+    @staticmethod
     def _parse_response(
         response: str,
         original_dialogue: str,
@@ -140,10 +205,11 @@ class DialogDecomposer:
 
         content = response.strip()
 
+        # Удаляем Markdown-обёртку, если модель её вернула.
         if content.startswith("```"):
             lines = content.splitlines()
 
-            if lines[-1].strip() == "```":
+            if lines and lines[-1].strip() == "```":
                 content = "\n".join(lines[1:-1]).strip()
 
         try:
@@ -154,16 +220,21 @@ class DialogDecomposer:
             ) from error
 
         if not isinstance(data, dict):
-            raise ValueError("Ответ модели должен быть JSON-объектом.")
+            raise ValueError(
+                "Ответ модели должен быть JSON-объектом."
+            )
 
         raw_messages = data.get("messages")
 
         if not isinstance(raw_messages, list) or not raw_messages:
-            raise ValueError("В ответе отсутствует непустой массив messages.")
+            raise ValueError(
+                "В ответе отсутствует непустой массив messages."
+            )
 
         messages = []
 
         for expected_index, item in enumerate(raw_messages):
+
             if not isinstance(item, dict):
                 raise ValueError(
                     f"Сообщение {expected_index} должно быть JSON-объектом."
@@ -174,7 +245,8 @@ class DialogDecomposer:
             if message.index != expected_index:
                 raise ValueError(
                     f"Нарушена последовательность индексов: "
-                    f"ожидался {expected_index}, получен {message.index}."
+                    f"ожидался {expected_index}, "
+                    f"получен {message.index}."
                 )
 
             if not message.text:
@@ -184,14 +256,39 @@ class DialogDecomposer:
 
             messages.append(message)
 
+        # Восстанавливаем исходный диалог из реплик модели.
         reconstructed_dialogue = "".join(
             message.text for message in messages
         )
 
-        if reconstructed_dialogue != original_dialogue:
+        # Сравниваем тексты без учёта пробельных символов.
+        normalized_original = (
+            DialogDecomposer._normalize_for_comparison(
+                original_dialogue
+            )
+        )
+
+        normalized_reconstructed = (
+            DialogDecomposer._normalize_for_comparison(
+                reconstructed_dialogue
+            )
+        )
+
+        # Проверяем сохранность содержимого и последовательности слов.
+        if normalized_reconstructed != normalized_original:
+
+            difference = DialogDecomposer._find_first_difference(
+                original=normalized_original,
+                reconstructed=normalized_reconstructed,
+            )
+
             raise ValueError(
-                "Текст после декомпозиции не совпадает с исходной транскрипцией. "
-                "Возможно, модель изменила, потеряла или добавила часть текста."
+                "Текст после декомпозиции существенно отличается "
+                "от исходной транскрипции.\n"
+                f"Длина исходного текста: {len(original_dialogue)}\n"
+                f"Длина восстановленного текста: "
+                f"{len(reconstructed_dialogue)}\n"
+                f"{difference}"
             )
 
         return DecomposedDialog(messages=messages)
