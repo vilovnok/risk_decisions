@@ -79,6 +79,7 @@ class GigaChatClient:
             "temperature": self.temperature,
             "top_p": self.top_p,
             "max_tokens": MAX_TOKENS,
+            "max_len_reasoning": 4048,
             "profanity_check": False,
         }
 
