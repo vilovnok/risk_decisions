@@ -115,17 +115,12 @@ class DialogDecomposer:
                 f"Исходный dialogue пуст или имеет неверный формат. "
                 f"ID={example_id}"
             )
-        
-        print('\n\n')
-        print(dialogue)
-        print('\n\n')
+
+        user_prompt = f"""Диалог для декомпозиции не структурированного диалога:\n\n{dialogue}""".strip()
         
         response = self.client.invoke(
             system_prompt=SYSTEM_PROMPT,
-            user_prompt=json.dumps(
-                {"dialogue": dialogue},
-                ensure_ascii=False,
-            ),
+            user_prompt=user_prompt,
         )
 
         if not isinstance(response, str) or not response.strip():
