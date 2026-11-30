@@ -116,7 +116,7 @@ class DialogDecomposer:
                 f"ID={example_id}"
             )
 
-        user_prompt = f"""Диалог для декомпозиции не структурированного диалога:\n\n{dialogue}""".strip()
+        user_prompt = f"""Декомпозиции неструктурированный диалог:\n\n{dialogue}\n\nРазбей диалог на роли.""".strip()
         
         response = self.client.invoke(
             system_prompt=SYSTEM_PROMPT,
