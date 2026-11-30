@@ -44,7 +44,10 @@ def get_pipeline() -> tuple[DialogDecomposer, CriteriaClassifier]:
     """Создаёт отдельный экземпляр клиента для каждого потока."""
 
     if not hasattr(_thread_local, "pipeline"):
-        client = GigaChatClient()
+        client = GigaChatClient(
+            provider="sigma",
+            model="DeepSeek-V4.1-Flash",
+        )
 
         _thread_local.pipeline = (
             DialogDecomposer(client=client),
