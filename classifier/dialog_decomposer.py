@@ -1,4 +1,3 @@
-
 import json
 import logging
 import re
@@ -113,7 +112,8 @@ class DialogDecomposer:
 
         if not isinstance(dialogue, str) or not dialogue.strip():
             raise ValueError(
-                "Исходный dialogue пуст или имеет неверный формат."
+                f"Исходный dialogue пуст или имеет неверный формат. "
+                f"ID={example_id}"
             )
 
         response = self.client.invoke(
@@ -132,6 +132,7 @@ class DialogDecomposer:
         dialog = self._parse_response(
             response=response,
             original_dialogue=dialogue,
+            example_id=example_id,
         )
 
         return DecompositionResult(
@@ -169,6 +170,7 @@ class DialogDecomposer:
         )
 
         if difference_index == limit:
+
             if len(original) > len(reconstructed):
                 return (
                     "Возможно, потерян фрагмент исходного текста.\n"
@@ -191,44 +193,155 @@ class DialogDecomposer:
         return (
             f"Первое расхождение на позиции {difference_index}.\n"
             f"Исходный текст: {original[start:end]!r}\n"
-            f"Текст после декомпозиции: {reconstructed[start:end]!r}\n"
-            f"Символ в исходном тексте: {original[difference_index]!r}\n"
+            f"Текст после декомпозиции: "
+            f"{reconstructed[start:end]!r}\n"
+            f"Символ в исходном тексте: "
+            f"{original[difference_index]!r}\n"
             f"Символ в результате модели: "
             f"{reconstructed[difference_index]!r}"
         )
 
     @staticmethod
-    def _parse_response(
+    def _extract_json(
         response: str,
-        original_dialogue: str,
-    ) -> DecomposedDialog:
+        example_id: str,
+    ) -> dict:
+        """
+        Извлекает JSON-объект из ответа модели.
+
+        Поддерживает:
+        - чистый JSON;
+        - JSON внутри Markdown-обёртки;
+        - дополнительный текст до или после JSON.
+
+        Не исправляет повреждённый или неполный JSON.
+        """
 
         content = response.strip()
 
-        # Удаляем Markdown-обёртку, если модель её вернула.
+        # Удаляем Markdown-обёртку, если она присутствует.
         if content.startswith("```"):
             lines = content.splitlines()
 
-            if lines and lines[-1].strip() == "```":
+            if (
+                len(lines) >= 3
+                and lines[-1].strip() == "```"
+            ):
                 content = "\n".join(lines[1:-1]).strip()
 
+        # Сначала пробуем разобрать ответ целиком.
         try:
             data = json.loads(content)
-        except json.JSONDecodeError as error:
+
+            if not isinstance(data, dict):
+                raise ValueError(
+                    "Ответ модели должен быть JSON-объектом. "
+                    f"ID={example_id}"
+                )
+
+            return data
+
+        except json.JSONDecodeError:
+            pass
+
+        # Если в ответе есть дополнительный текст,
+        # ищем начало JSON-объекта.
+        start_index = content.find("{")
+
+        if start_index == -1:
+            logger.error(
+                "В ответе модели не найден JSON-объект. "
+                "ID=%s, длина ответа=%s, начало ответа=%r",
+                example_id,
+                len(response),
+                response[:500],
+            )
+
             raise ValueError(
-                f"Модель вернула некорректный JSON: {error}"
+                f"В ответе модели отсутствует JSON-объект. "
+                f"ID={example_id}"
+            )
+
+        # Используем raw_decode, чтобы корректно определить
+        # конец JSON-объекта, не захватывая лишний текст.
+        try:
+            decoder = json.JSONDecoder()
+
+            data, end_index = decoder.raw_decode(
+                content,
+                start_index,
+            )
+
+        except json.JSONDecodeError as error:
+            logger.error(
+                "Не удалось извлечь JSON из ответа модели. "
+                "ID=%s, длина ответа=%s, ошибка=%s, начало ответа=%r",
+                example_id,
+                len(response),
+                error,
+                response[:500],
+            )
+
+            raise ValueError(
+                f"Модель вернула некорректный или неполный JSON. "
+                f"ID={example_id}. Ошибка: {error}"
             ) from error
 
         if not isinstance(data, dict):
             raise ValueError(
-                "Ответ модели должен быть JSON-объектом."
+                f"Извлечённый JSON должен быть объектом. "
+                f"ID={example_id}"
             )
+
+        # Проверяем наличие дополнительного текста после JSON.
+        trailing_content = content[end_index:].strip()
+
+        if trailing_content:
+            logger.warning(
+                "Модель вернула дополнительный текст после JSON. "
+                "ID=%s, длина дополнительного текста=%s",
+                example_id,
+                len(trailing_content),
+            )
+
+        # Проверяем наличие текста перед JSON.
+        leading_content = content[:start_index].strip()
+
+        if leading_content:
+            logger.warning(
+                "Модель вернула дополнительный текст перед JSON. "
+                "ID=%s, длина дополнительного текста=%s",
+                example_id,
+                len(leading_content),
+            )
+
+        return data
+
+    @staticmethod
+    def _parse_response(
+        response: str,
+        original_dialogue: str,
+        example_id: str = "unknown",
+    ) -> DecomposedDialog:
+
+        if not isinstance(response, str) or not response.strip():
+            raise ValueError(
+                f"Ответ модели пуст или имеет неверный формат. "
+                f"ID={example_id}"
+            )
+
+        # Извлекаем JSON из ответа модели.
+        data = DialogDecomposer._extract_json(
+            response=response,
+            example_id=example_id,
+        )
 
         raw_messages = data.get("messages")
 
         if not isinstance(raw_messages, list) or not raw_messages:
             raise ValueError(
-                "В ответе отсутствует непустой массив messages."
+                f"В ответе отсутствует непустой массив messages. "
+                f"ID={example_id}"
             )
 
         messages = []
@@ -237,21 +350,31 @@ class DialogDecomposer:
 
             if not isinstance(item, dict):
                 raise ValueError(
-                    f"Сообщение {expected_index} должно быть JSON-объектом."
+                    f"Сообщение {expected_index} должно быть "
+                    f"JSON-объектом. ID={example_id}"
                 )
 
-            message = DialogMessage.model_validate(item)
+            try:
+                message = DialogMessage.model_validate(item)
+
+            except Exception as error:
+                raise ValueError(
+                    f"Ошибка валидации сообщения {expected_index}. "
+                    f"ID={example_id}. Ошибка: {error}"
+                ) from error
 
             if message.index != expected_index:
                 raise ValueError(
-                    f"Нарушена последовательность индексов: "
-                    f"ожидался {expected_index}, "
-                    f"получен {message.index}."
+                    f"Нарушена последовательность индексов. "
+                    f"Ожидался индекс {expected_index}, "
+                    f"получен {message.index}. "
+                    f"ID={example_id}"
                 )
 
-            if not message.text:
+            if not message.text or not message.text.strip():
                 raise ValueError(
-                    f"Сообщение {expected_index} содержит пустой текст."
+                    f"Сообщение {expected_index} содержит пустой текст. "
+                    f"ID={example_id}"
                 )
 
             messages.append(message)
@@ -285,6 +408,7 @@ class DialogDecomposer:
             raise ValueError(
                 "Текст после декомпозиции существенно отличается "
                 "от исходной транскрипции.\n"
+                f"ID={example_id}\n"
                 f"Длина исходного текста: {len(original_dialogue)}\n"
                 f"Длина восстановленного текста: "
                 f"{len(reconstructed_dialogue)}\n"
