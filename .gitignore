@@ -1,0 +1,44 @@
+# Working zone — local only, do not commit
+.context/
+logs/
+data/*.csv
+data/*.ipynb
+predicts/pool_1_merged.json
+predicts/pool_2_merged.json
+predicts/pool_3_merged.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Ngrok
+ngrok.yml
+*.log
