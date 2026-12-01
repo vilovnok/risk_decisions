@@ -82,50 +82,49 @@ class GigaChatClient:
             "profanity_check": False,
             "safety_check": False,
             "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "dialog_decomposition",
-                "strict": True,
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "messages": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "index": {
-                                        "type": "integer"
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "dialog_decomposition",
+                    "strict": True,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "messages": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "index": {
+                                            "type": "integer"
+                                        },
+                                        "role": {
+                                            "type": "string",
+                                            "enum": [
+                                                "CLIENT",
+                                                "EMPLOYEE"
+                                            ]
+                                        },
+                                        "text": {
+                                            "type": "string"
+                                        }
                                     },
-                                    "role": {
-                                        "type": "string",
-                                        "enum": [
-                                            "CLIENT",
-                                            "EMPLOYEE"
-                                        ]
-                                    },
-                                    "text": {
-                                        "type": "string"
-                                    }
-                                },
-                                "required": [
-                                    "index",
-                                    "role",
-                                    "text"
-                                ],
-                                "additionalProperties": False
+                                    "required": [
+                                        "index",
+                                        "role",
+                                        "text"
+                                    ],
+                                    "additionalProperties": False
+                                }
                             }
-                        }
-                    },
-                    "required": [
-                        "messages"
-                    ],
-                    "additionalProperties": False
+                        },
+                        "required": [
+                            "messages"
+                        ],
+                        "additionalProperties": False
+                    }
                 }
-            }
-        },
+            },
         }
-
         headers = {
             "Authorization": f"Bearer {self.token}",
             "Content-Type": "application/json",
