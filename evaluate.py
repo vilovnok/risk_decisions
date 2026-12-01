@@ -1,3 +1,4 @@
+
 import argparse
 import json
 import logging
@@ -11,122 +12,312 @@ from typing import Any
 import pandas as pd
 
 from classifier.criteria_classifier import CriteriaClassifier
-from classifier.dialog_decomposer import DialogDecomposer
 from classifier.llm import GigaChatClient
-from classifier.schemas import InputData
+from classifier.schemas import DecompositionResult
 
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
+    format="%(asctime)s | %(levelname)s | %(threadName)s | %(message)s",
 )
 
 logger = logging.getLogger(__name__)
 
 
-INPUT_COLUMN = "INPUT:input"
-GOLDEN_COLUMN = "GOLDEN:agent"
-FILENAME_COLUMN = "FILENAME"
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
-DEFAULT_INPUT = (
-    "/home/work/22850885@sigma.sbrf.ru/project/workplaces/"
-    "data/tagme_balanced_small_dataset.csv"
+DEFAULT_DECOMPOSED = Path(
+    "decomp_dialog/pool_1_decomposed.json"
+)
+
+DEFAULT_PREPARED = Path(
+    "predicts/pool_1_prepared.json"
+)
+
+DEFAULT_OUTPUT = Path(
+    "data/classification_results.csv"
 )
 
 _thread_local = threading.local()
 
 
-# --------------------------------------------------
-# THREAD-LOCAL CLIENTS
-# --------------------------------------------------
+# ============================================================
+# THREAD-LOCAL CLASSIFIER
+# ============================================================
 
-def get_pipeline() -> tuple[DialogDecomposer, CriteriaClassifier]:
-    """Создаёт отдельный экземпляр клиента для каждого потока."""
+def get_classifier() -> CriteriaClassifier:
+    """Создаёт отдельный клиент и классификатор для каждого потока."""
 
-    if not hasattr(_thread_local, "pipeline"):
+    if not hasattr(_thread_local, "classifier"):
         client = GigaChatClient(
             provider="sigma",
             model="DeepSeek-V4.1-Flash",
         )
 
-        _thread_local.pipeline = (
-            DialogDecomposer(client=client),
-            CriteriaClassifier(client=client),
+        _thread_local.classifier = CriteriaClassifier(
+            client=client,
         )
 
-    return _thread_local.pipeline
+    return _thread_local.classifier
 
 
-# --------------------------------------------------
-# INPUT
-# --------------------------------------------------
+# ============================================================
+# JSON INPUT
+# ============================================================
 
-def load_criteria(path: Path) -> list[dict[str, Any]]:
-    """Загружает список подкритериев из JSON."""
+def load_json_array(path: Path) -> list[dict[str, Any]]:
+    """Загружает JSON-массив объектов."""
+
+    if not path.exists():
+        raise FileNotFoundError(f"Файл не найден: {path}")
+
+    logger.info("Загрузка файла: %s", path)
 
     with path.open("r", encoding="utf-8") as file:
         data = json.load(file)
 
-    if isinstance(data, list):
-        classes = data
-    elif isinstance(data, dict):
-        classes = data.get("classes")
-
-        if classes is None and isinstance(data.get("premarkup"), dict):
-            classes = data["premarkup"].get("classes")
-    else:
+    if not isinstance(data, list):
         raise ValueError(
-            "Файл подкритериев должен содержать JSON-массив "
-            "или объект с полем classes."
+            f"Файл {path} должен содержать JSON-массив."
         )
 
+    for index, item in enumerate(data):
+        if not isinstance(item, dict):
+            raise ValueError(
+                f"Элемент с индексом {index} в {path} "
+                "должен быть JSON-объектом."
+            )
+
+    logger.info("Загружено записей: %d", len(data))
+
+    return data
+
+
+def build_id_index(
+    records: list[dict[str, Any]],
+    source_name: str,
+) -> dict[str, dict[str, Any]]:
+    """Создаёт индекс записей по id и проверяет дубликаты."""
+
+    indexed = {}
+
+    for index, item in enumerate(records):
+        record_id = item.get("id")
+
+        if not isinstance(record_id, str) or not record_id.strip():
+            raise ValueError(
+                f"{source_name}: у записи с индексом {index} "
+                "отсутствует корректный id."
+            )
+
+        if record_id in indexed:
+            raise ValueError(
+                f"{source_name}: обнаружен повторяющийся id: "
+                f"{record_id}"
+            )
+
+        indexed[record_id] = item
+
+    return indexed
+
+
+# ============================================================
+# PREPARED DATA
+# ============================================================
+
+def extract_prepared_data(
+    item: dict[str, Any],
+    record_id: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Извлекает допустимые критерии и эталонную разметку.
+
+    part_system_prompt используется для получения premarkup.classes.
+    result используется исключительно для последующей оценки.
+    """
+
+    part_system_prompt = item.get("part_system_prompt")
+
+    if not isinstance(part_system_prompt, str):
+        raise ValueError(
+            f"id={record_id}: part_system_prompt должен быть строкой."
+        )
+
+    try:
+        prompt_data = json.loads(part_system_prompt)
+
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            f"id={record_id}: не удалось разобрать part_system_prompt: "
+            f"{error}"
+        ) from error
+
+    if not isinstance(prompt_data, dict):
+        raise ValueError(
+            f"id={record_id}: part_system_prompt "
+            "должен содержать JSON-объект."
+        )
+
+    premarkup = prompt_data.get("premarkup")
+
+    if not isinstance(premarkup, dict):
+        raise ValueError(
+            f"id={record_id}: в part_system_prompt "
+            "отсутствует объект premarkup."
+        )
+
+    classes = premarkup.get("classes")
+
     if not isinstance(classes, list):
-        raise ValueError("В файле не найден корректный массив подкритериев.")
+        raise ValueError(
+            f"id={record_id}: premarkup.classes "
+            "должен быть JSON-массивом."
+        )
 
     if not classes:
-        raise ValueError("Список подкритериев пуст.")
+        raise ValueError(
+            f"id={record_id}: список premarkup.classes пуст."
+        )
 
-    # Проверяем структуру и уникальность названий.
-    names = []
+    result = item.get("result")
+
+    if not isinstance(result, list):
+        raise ValueError(
+            f"id={record_id}: поле result должно быть JSON-массивом."
+        )
+
+    if not result:
+        raise ValueError(
+            f"id={record_id}: эталонный result пуст."
+        )
+
+    class_names = []
+    golden_names = []
 
     for index, criterion in enumerate(classes):
         if not isinstance(criterion, dict):
             raise ValueError(
-                f"Подкритерий с индексом {index} должен быть объектом."
+                f"id={record_id}: критерий с индексом {index} "
+                "должен быть объектом."
             )
 
         name = criterion.get("name")
 
         if not isinstance(name, str) or not name.strip():
             raise ValueError(
-                f"У подкритерия с индексом {index} отсутствует поле name."
+                f"id={record_id}: у критерия с индексом {index} "
+                "отсутствует корректное поле name."
             )
 
-        names.append(name)
+        class_names.append(name)
 
-    if len(names) != len(set(names)):
-        raise ValueError("В списке подкритериев есть повторяющиеся названия.")
+    for index, criterion in enumerate(result):
+        if not isinstance(criterion, dict):
+            raise ValueError(
+                f"id={record_id}: эталон с индексом {index} "
+                "должен быть объектом."
+            )
 
-    logger.info("Загружено подкритериев: %d", len(classes))
+        name = criterion.get("name")
 
-    return classes
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"id={record_id}: у эталона с индексом {index} "
+                "отсутствует корректное поле name."
+            )
+
+        golden_names.append(name)
+
+    if len(class_names) != len(set(class_names)):
+        raise ValueError(
+            f"id={record_id}: в premarkup.classes "
+            "обнаружены повторяющиеся названия критериев."
+        )
+
+    if len(golden_names) != len(set(golden_names)):
+        raise ValueError(
+            f"id={record_id}: в result "
+            "обнаружены повторяющиеся названия критериев."
+        )
+
+    if set(class_names) != set(golden_names):
+        missing_in_golden = sorted(set(class_names) - set(golden_names))
+        extra_in_golden = sorted(set(golden_names) - set(class_names))
+
+        raise ValueError(
+            f"id={record_id}: наборы критериев не совпадают. "
+            f"Отсутствуют в result: {missing_in_golden}. "
+            f"Лишние в result: {extra_in_golden}."
+        )
+
+    # Проверяем допустимые значения эталонной разметки.
+    for criterion in result:
+        answer = str(criterion.get("answer", ""))
+
+        if answer not in ("0", "1"):
+            raise ValueError(
+                f"id={record_id}: некорректный golden answer "
+                f"для критерия '{criterion['name']}': {answer!r}"
+            )
+
+    return classes, result
 
 
-def parse_input(value: Any) -> InputData:
-    """Преобразует значение INPUT:input в InputData."""
+# ============================================================
+# DECOMPOSED DIALOG
+# ============================================================
 
-    if isinstance(value, str):
-        value = json.loads(value)
+def parse_decomposed_dialog(
+    item: dict[str, Any],
+    record_id: str,
+) -> DecompositionResult:
+    """Проверяет структуру готового декомпозированного диалога."""
 
-    if not isinstance(value, dict):
-        raise ValueError("INPUT:input должен содержать JSON-объект.")
+    try:
+        decomposition = DecompositionResult.model_validate(item)
 
-    return InputData.model_validate(value)
+    except Exception as error:
+        raise ValueError(
+            f"id={record_id}: некорректная структура "
+            f"декомпозированного диалога: {error}"
+        ) from error
+
+    if decomposition.id != record_id:
+        raise ValueError(
+            f"id={record_id}: id внутри DecompositionResult "
+            f"не совпадает с ключом записи: {decomposition.id}"
+        )
+
+    if not decomposition.dialog.messages:
+        raise ValueError(
+            f"id={record_id}: список dialog.messages пуст."
+        )
+
+    indexes = [
+        message.index
+        for message in decomposition.dialog.messages
+    ]
+
+    if len(indexes) != len(set(indexes)):
+        raise ValueError(
+            f"id={record_id}: обнаружены повторяющиеся "
+            "индексы сообщений."
+        )
+
+    if indexes != sorted(indexes):
+        raise ValueError(
+            f"id={record_id}: сообщения расположены "
+            "не в порядке index."
+        )
+
+    return decomposition
 
 
-# --------------------------------------------------
+# ============================================================
 # RETRIES
-# --------------------------------------------------
+# ============================================================
 
 def execute_with_retries(
     function,
@@ -134,7 +325,7 @@ def execute_with_retries(
     retry_delay: float,
     stage: str,
 ):
-    """Повторяет выполнение этапа при возникновении ошибки."""
+    """Повторяет выполнение операции при возникновении ошибки."""
 
     for attempt in range(retries + 1):
         try:
@@ -145,7 +336,8 @@ def execute_with_retries(
                 raise
 
             logger.warning(
-                "%s: ошибка на попытке %d/%d. Повтор через %.1f сек.",
+                "%s: ошибка на попытке %d/%d. "
+                "Повтор через %.1f сек.",
                 stage,
                 attempt + 1,
                 retries + 1,
@@ -156,206 +348,459 @@ def execute_with_retries(
             time.sleep(retry_delay)
 
 
-# --------------------------------------------------
+# ============================================================
 # PROCESSING
-# --------------------------------------------------
+# ============================================================
 
-def process_row(
-    row_index: int,
-    row: dict[str, Any],
-    criteria: list[dict[str, Any]],
+def process_record(
+    record_id: str,
+    decomposed_item: dict[str, Any],
+    prepared_item: dict[str, Any],
     retries: int,
     retry_delay: float,
 ) -> dict[str, Any]:
-    """Обрабатывает одну строку датасета."""
+    """Классифицирует один диалог и сравнивает его с эталоном."""
 
-    result = {
-        "row_index": row_index,
-        "filename": row.get(FILENAME_COLUMN, ""),
-        "golden": row.get(GOLDEN_COLUMN, ""),
-        "session_id": "",
-        "decomposition": "",
-        "classification": "",
+    output = {
+        "id": record_id,
+        "dialogue": "",
+        "messages_count": 0,
+        "criteria_count": 0,
+        "golden": [],
+        "classification": [],
         "status": "failed",
         "failed_stage": "",
         "error": "",
     }
 
-    try:
-        input_data = parse_input(row[INPUT_COLUMN])
-
-    except Exception as error:
-        result["failed_stage"] = "input"
-        result["error"] = repr(error)
-        return result
-
-    decomposer, classifier = get_pipeline()
-
-    # --------------------------------------------------
-    # NODE 1: DIALOG DECOMPOSITION
-    # --------------------------------------------------
+    # --------------------------------------------------------
+    # STAGE 1: INPUT VALIDATION
+    # --------------------------------------------------------
 
     try:
-        decomposition = execute_with_retries(
-            function=lambda: decomposer.decompose(input_data),
-            retries=retries,
-            retry_delay=retry_delay,
-            stage=f"row={row_index} decomposition",
+        decomposition = parse_decomposed_dialog(
+            decomposed_item,
+            record_id,
         )
 
-        result["session_id"] = decomposition.dialog.session_id
-
-        result["decomposition"] = json.dumps(
-            decomposition.model_dump(mode="json"),
-            ensure_ascii=False,
+        classes, golden = extract_prepared_data(
+            prepared_item,
+            record_id,
         )
 
-    except Exception as error:
-        result["failed_stage"] = "decomposition"
-        result["error"] = repr(error)
-        return result
+        output["dialogue"] = decomposition.dialogue
+        output["messages_count"] = len(
+            decomposition.dialog.messages
+        )
+        output["criteria_count"] = len(classes)
 
-    # --------------------------------------------------
-    # NODE 2: CRITERIA CLASSIFICATION
-    # --------------------------------------------------
+        output["golden"] = golden
+
+    except Exception as error:
+        output["failed_stage"] = "input"
+        output["error"] = repr(error)
+        return output
+
+    # --------------------------------------------------------
+    # STAGE 2: CLASSIFICATION
+    # --------------------------------------------------------
 
     try:
+        classifier = get_classifier()
+
         classification = execute_with_retries(
             function=lambda: classifier.classify(
                 dialog=decomposition.dialog,
-                premarkup_classes=criteria,
+                premarkup_classes=classes,
             ),
             retries=retries,
             retry_delay=retry_delay,
-            stage=f"row={row_index} classification",
+            stage=f"id={record_id} classification",
         )
 
-        result["classification"] = json.dumps(
-            [
-                item.model_dump(mode="json")
-                for item in classification
-            ],
-            ensure_ascii=False,
-        )
+        output["classification"] = [
+            item.model_dump(mode="json")
+            for item in classification
+        ]
 
     except Exception as error:
-        result["failed_stage"] = "classification"
-        result["error"] = repr(error)
-        return result
+        output["failed_stage"] = "classification"
+        output["error"] = repr(error)
+        return output
 
-    result["status"] = "completed"
+    # --------------------------------------------------------
+    # STAGE 3: GOLDEN VALIDATION
+    # --------------------------------------------------------
 
-    return result
+    try:
+        golden_by_name = {
+            item["name"]: str(item["answer"])
+            for item in golden
+        }
+
+        predicted_by_name = {
+            item["name"]: item["answer"]
+            for item in output["classification"]
+        }
+
+        if set(golden_by_name) != set(predicted_by_name):
+            raise ValueError(
+                "Наборы критериев в предсказаниях "
+                "и эталонной разметке не совпадают."
+            )
+
+    except Exception as error:
+        output["failed_stage"] = "evaluation"
+        output["error"] = repr(error)
+        return output
+
+    output["status"] = "completed"
+
+    return output
 
 
-# --------------------------------------------------
+# ============================================================
+# METRICS
+# ============================================================
+
+def calculate_binary_metrics(
+    tp: int,
+    fp: int,
+    fn: int,
+    tn: int,
+) -> dict[str, Any]:
+    """Рассчитывает метрики бинарной классификации."""
+
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+
+    f1 = (
+        2 * precision * recall / (precision + recall)
+        if precision + recall
+        else 0.0
+    )
+
+    total = tp + fp + fn + tn
+
+    accuracy = (
+        (tp + tn) / total
+        if total
+        else 0.0
+    )
+
+    return {
+        "TP": tp,
+        "FP": fp,
+        "FN": fn,
+        "TN": tn,
+        "precision": round(precision, 4),
+        "recall": round(recall, 4),
+        "f1": round(f1, 4),
+        "accuracy": round(accuracy, 4),
+        "support": tp + fn,
+        "total": total,
+    }
+
+
+def calculate_metrics(
+    results: dict[int, dict[str, Any]],
+    total: int,
+    missing_decomposed_ids: list[str],
+    missing_prepared_ids: list[str],
+) -> dict[str, Any]:
+    """Рассчитывает метрики по всем успешно классифицированным диалогам."""
+
+    completed = [
+        item
+        for item in results.values()
+        if item["status"] == "completed"
+    ]
+
+    failed = [
+        item
+        for item in results.values()
+        if item["status"] == "failed"
+    ]
+
+    # --------------------------------------------------------
+    # METRICS BY CRITERION
+    # --------------------------------------------------------
+
+    counters: dict[str, dict[str, int]] = {}
+
+    for record in completed:
+        golden_by_name = {
+            item["name"]: str(item["answer"])
+            for item in record["golden"]
+        }
+
+        predicted_by_name = {
+            item["name"]: item["answer"]
+            for item in record["classification"]
+        }
+
+        for name, golden_answer in golden_by_name.items():
+            predicted_answer = predicted_by_name[name]
+
+            if name not in counters:
+                counters[name] = {
+                    "TP": 0,
+                    "FP": 0,
+                    "FN": 0,
+                    "TN": 0,
+                }
+
+            if golden_answer == "1" and predicted_answer == "1":
+                counters[name]["TP"] += 1
+
+            elif golden_answer == "0" and predicted_answer == "1":
+                counters[name]["FP"] += 1
+
+            elif golden_answer == "1" and predicted_answer == "0":
+                counters[name]["FN"] += 1
+
+            elif golden_answer == "0" and predicted_answer == "0":
+                counters[name]["TN"] += 1
+
+    per_criterion = {}
+
+    for name, values in counters.items():
+        per_criterion[name] = calculate_binary_metrics(
+            tp=values["TP"],
+            fp=values["FP"],
+            fn=values["FN"],
+            tn=values["TN"],
+        )
+
+    # --------------------------------------------------------
+    # MICRO METRICS
+    # --------------------------------------------------------
+
+    total_tp = sum(item["TP"] for item in counters.values())
+    total_fp = sum(item["FP"] for item in counters.values())
+    total_fn = sum(item["FN"] for item in counters.values())
+    total_tn = sum(item["TN"] for item in counters.values())
+
+    micro = calculate_binary_metrics(
+        tp=total_tp,
+        fp=total_fp,
+        fn=total_fn,
+        tn=total_tn,
+    )
+
+    # --------------------------------------------------------
+    # MACRO METRICS
+    # --------------------------------------------------------
+
+    macro = {}
+
+    for metric_name in (
+        "precision",
+        "recall",
+        "f1",
+        "accuracy",
+    ):
+        values = [
+            item[metric_name]
+            for item in per_criterion.values()
+        ]
+
+        macro[metric_name] = round(
+            sum(values) / len(values),
+            4,
+        ) if values else 0.0
+
+    # --------------------------------------------------------
+    # PROCESSING STATISTICS
+    # --------------------------------------------------------
+
+    failed_by_stage = {}
+
+    for item in failed:
+        stage = item["failed_stage"] or "unknown"
+        failed_by_stage[stage] = (
+            failed_by_stage.get(stage, 0) + 1
+        )
+
+    metrics = {
+        "processing": {
+            "total_decomposed": total,
+            "total_prepared": total,
+            "matched_ids": len(results),
+            "completed": len(completed),
+            "failed": len(failed),
+            "completion_rate": round(
+                len(completed) / len(results),
+                4,
+            ) if results else 0.0,
+            "failed_by_stage": failed_by_stage,
+            "missing_from_decomposed": missing_decomposed_ids,
+            "missing_from_prepared": missing_prepared_ids,
+        },
+        "classification": {
+            "evaluated_dialogs": len(completed),
+            "evaluated_criterion_instances": sum(
+                item["total"]
+                for item in per_criterion.values()
+            ),
+            "micro": micro,
+            "macro": macro,
+            "per_criterion": per_criterion,
+        },
+    }
+
+    return metrics
+
+
+# ============================================================
 # OUTPUT
-# --------------------------------------------------
+# ============================================================
+
+def atomic_write_json(
+    data: Any,
+    path: Path,
+) -> None:
+    """Атомарно сохраняет JSON."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    temporary_path = path.with_suffix(
+        path.suffix + ".tmp"
+    )
+
+    with temporary_path.open("w", encoding="utf-8") as file:
+        json.dump(
+            data,
+            file,
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    temporary_path.replace(path)
+
 
 def save_results(
     results: dict[int, dict[str, Any]],
-    output_path: Path,
+    csv_path: Path,
+    json_path: Path,
 ) -> None:
-    """Сохраняет результаты в исходном порядке строк."""
+    """Сохраняет результаты в JSON и CSV."""
 
     ordered_results = [
         results[index]
         for index in sorted(results)
     ]
 
-    dataframe = pd.DataFrame(ordered_results)
+    # Полный JSON.
+    atomic_write_json(
+        ordered_results,
+        json_path,
+    )
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    # Компактная таблица CSV.
+    csv_rows = []
+
+    for item in ordered_results:
+        csv_rows.append({
+            "id": item["id"],
+            "messages_count": item["messages_count"],
+            "criteria_count": item["criteria_count"],
+            "golden": json.dumps(
+                item["golden"],
+                ensure_ascii=False,
+            ),
+            "classification": json.dumps(
+                item["classification"],
+                ensure_ascii=False,
+            ),
+            "status": item["status"],
+            "failed_stage": item["failed_stage"],
+            "error": item["error"],
+        })
+
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+
+    dataframe = pd.DataFrame(csv_rows)
+
+    temporary_path = csv_path.with_suffix(
+        csv_path.suffix + ".tmp"
+    )
 
     dataframe.to_csv(
-        output_path,
+        temporary_path,
         index=False,
         encoding="utf-8-sig",
     )
+
+    temporary_path.replace(csv_path)
 
 
 def save_metrics(
     results: dict[int, dict[str, Any]],
     metrics_path: Path,
     total: int,
+    missing_decomposed_ids: list[str],
+    missing_prepared_ids: list[str],
 ) -> None:
-    """Сохраняет агрегированную статистику обработки."""
+    """Сохраняет статистику обработки и метрики классификации."""
 
-    values = list(results.values())
-
-    completed = sum(
-        item["status"] == "completed"
-        for item in values
+    metrics = calculate_metrics(
+        results=results,
+        total=total,
+        missing_decomposed_ids=missing_decomposed_ids,
+        missing_prepared_ids=missing_prepared_ids,
     )
 
-    failed = sum(
-        item["status"] == "failed"
-        for item in values
+    atomic_write_json(
+        metrics,
+        metrics_path,
     )
 
-    metrics = {
-        "total": total,
-        "processed": len(values),
-        "completed": completed,
-        "failed": failed,
-        "failed_by_stage": {
-            stage: sum(
-                item["failed_stage"] == stage
-                for item in values
-            )
-            for stage in (
-                "input",
-                "decomposition",
-                "classification",
-            )
-        },
-        "completion_rate": round(
-            completed / total,
-            4,
-        ) if total else 0,
-    }
+    logger.info(
+        "Обработка: completed=%d, failed=%d",
+        metrics["processing"]["completed"],
+        metrics["processing"]["failed"],
+    )
 
-    metrics_path.parent.mkdir(parents=True, exist_ok=True)
-
-    with metrics_path.open("w", encoding="utf-8") as file:
-        json.dump(
-            metrics,
-            file,
-            ensure_ascii=False,
-            indent=2,
-        )
-
-    logger.info("Метрики: %s", metrics)
+    logger.info(
+        "Micro F1=%.4f | Micro Precision=%.4f | Micro Recall=%.4f",
+        metrics["classification"]["micro"]["f1"],
+        metrics["classification"]["micro"]["precision"],
+        metrics["classification"]["micro"]["recall"],
+    )
 
 
-# --------------------------------------------------
+# ============================================================
 # MAIN
-# --------------------------------------------------
+# ============================================================
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Декомпозиция и классификация банковских диалогов."
+        description=(
+            "Классификация готовых декомпозированных "
+            "банковских диалогов."
+        )
     )
 
     parser.add_argument(
-        "--input",
+        "--decomposed",
         type=Path,
-        default=Path(DEFAULT_INPUT),
-        help="Путь к исходному CSV.",
+        default=DEFAULT_DECOMPOSED,
+        help="JSON с декомпозированными диалогами.",
     )
 
     parser.add_argument(
-        "--criteria-file",
+        "--prepared",
         type=Path,
-        required=True,
-        help="Путь к JSON-файлу с подкритериями.",
+        default=DEFAULT_PREPARED,
+        help="JSON с part_system_prompt и эталонным result.",
     )
 
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("data/evaluation_results.csv"),
-        help="Путь к CSV с результатами.",
+        default=DEFAULT_OUTPUT,
+        help="Путь к итоговому CSV.",
     )
 
     parser.add_argument(
@@ -370,7 +815,7 @@ def main():
         "--retries",
         type=int,
         default=2,
-        help="Количество повторных попыток для каждой ноды.",
+        help="Количество повторных попыток.",
     )
 
     parser.add_argument(
@@ -384,7 +829,7 @@ def main():
         "--save-every",
         type=int,
         default=10,
-        help="Сохранять результаты после каждых N обработанных строк.",
+        help="Сохранять результаты после каждых N диалогов.",
     )
 
     args = parser.parse_args()
@@ -401,122 +846,197 @@ def main():
     if args.save_every < 1:
         parser.error("--save-every должен быть не меньше 1.")
 
-    # --------------------------------------------------
-    # LOAD DATA
-    # --------------------------------------------------
+    # --------------------------------------------------------
+    # LOAD FILES
+    # --------------------------------------------------------
 
-    logger.info("Загрузка датасета: %s", args.input)
-
-    dataframe = pd.read_csv(
-        args.input,
-        encoding="utf-8-sig",
-        dtype=str,
-        keep_default_na=False,
+    decomposed_records = load_json_array(
+        args.decomposed
     )
 
-    required_columns = {
-        INPUT_COLUMN,
-        GOLDEN_COLUMN,
-    }
+    prepared_records = load_json_array(
+        args.prepared
+    )
 
-    missing_columns = required_columns - set(dataframe.columns)
+    decomposed_by_id = build_id_index(
+        decomposed_records,
+        "decomposed",
+    )
 
-    if missing_columns:
-        raise ValueError(
-            f"В CSV отсутствуют обязательные колонки: {missing_columns}"
+    prepared_by_id = build_id_index(
+        prepared_records,
+        "prepared",
+    )
+
+    decomposed_ids = set(decomposed_by_id)
+    prepared_ids = set(prepared_by_id)
+
+    missing_prepared_ids = sorted(
+        decomposed_ids - prepared_ids
+    )
+
+    missing_decomposed_ids = sorted(
+        prepared_ids - decomposed_ids
+    )
+
+    matched_ids = sorted(
+        decomposed_ids & prepared_ids
+    )
+
+    logger.info(
+        "Декомпозированных диалогов: %d",
+        len(decomposed_ids),
+    )
+
+    logger.info(
+        "Подготовленных записей: %d",
+        len(prepared_ids),
+    )
+
+    logger.info(
+        "Совпадающих id: %d",
+        len(matched_ids),
+    )
+
+    if missing_prepared_ids:
+        logger.warning(
+            "Отсутствуют в prepared: %d",
+            len(missing_prepared_ids),
         )
 
-    criteria = load_criteria(args.criteria_file)
+    if missing_decomposed_ids:
+        logger.warning(
+            "Отсутствуют в decomposed: %d",
+            len(missing_decomposed_ids),
+        )
 
-    total = len(dataframe)
+    if not matched_ids:
+        raise ValueError(
+            "Не найдено ни одного совпадающего id "
+            "между входными файлами."
+        )
 
-    if total == 0:
-        raise ValueError("Исходный датасет пуст.")
+    # --------------------------------------------------------
+    # OUTPUT PATHS
+    # --------------------------------------------------------
 
-    logger.info("Строк в датасете: %d", total)
-    logger.info("Количество потоков: %d", args.workers)
+    csv_path = args.output
 
-    rows = dataframe.to_dict(orient="records")
-
-    results: dict[int, dict[str, Any]] = {}
+    json_path = args.output.with_suffix(".json")
 
     metrics_path = args.output.with_name(
         f"{args.output.stem}_metrics.json"
     )
 
-    # --------------------------------------------------
-    # PARALLEL PROCESSING
-    # --------------------------------------------------
+    logger.info("CSV: %s", csv_path)
+    logger.info("JSON: %s", json_path)
+    logger.info("Metrics: %s", metrics_path)
 
-    with ThreadPoolExecutor(max_workers=args.workers) as executor:
+    # --------------------------------------------------------
+    # PARALLEL PROCESSING
+    # --------------------------------------------------------
+
+    results: dict[int, dict[str, Any]] = {}
+
+    total = len(matched_ids)
+
+    logger.info(
+        "Начало классификации: диалогов=%d, workers=%d",
+        total,
+        args.workers,
+    )
+
+    with ThreadPoolExecutor(
+        max_workers=args.workers
+    ) as executor:
+
         futures = {
             executor.submit(
-                process_row,
-                row_index,
-                row,
-                criteria,
+                process_record,
+                record_id,
+                decomposed_by_id[record_id],
+                prepared_by_id[record_id],
                 args.retries,
                 args.retry_delay,
-            ): row_index
-            for row_index, row in enumerate(rows)
+            ): index
+            for index, record_id in enumerate(matched_ids)
         }
 
         for completed_count, future in enumerate(
             as_completed(futures),
             start=1,
         ):
-            row_index = futures[future]
+            index = futures[future]
+            record_id = matched_ids[index]
 
             try:
                 result = future.result()
 
             except Exception as error:
+                logger.exception(
+                    "Необработанная ошибка для id=%s",
+                    record_id,
+                )
+
                 result = {
-                    "row_index": row_index,
-                    "filename": rows[row_index].get(FILENAME_COLUMN, ""),
-                    "golden": rows[row_index].get(GOLDEN_COLUMN, ""),
-                    "session_id": "",
-                    "decomposition": "",
-                    "classification": "",
+                    "id": record_id,
+                    "dialogue": "",
+                    "messages_count": 0,
+                    "criteria_count": 0,
+                    "golden": [],
+                    "classification": [],
                     "status": "failed",
                     "failed_stage": "pipeline",
                     "error": repr(error),
                 }
 
-            results[row_index] = result
+            results[index] = result
 
             logger.info(
-                "[%d/%d] row=%d | status=%s | stage=%s",
+                "[%d/%d] id=%s | status=%s | stage=%s",
                 completed_count,
                 total,
-                row_index,
+                record_id,
                 result["status"],
                 result["failed_stage"] or "-",
             )
 
             if completed_count % args.save_every == 0:
-                save_results(results, args.output)
+                save_results(
+                    results,
+                    csv_path,
+                    json_path,
+                )
 
                 save_metrics(
                     results=results,
                     metrics_path=metrics_path,
                     total=total,
+                    missing_decomposed_ids=missing_decomposed_ids,
+                    missing_prepared_ids=missing_prepared_ids,
                 )
 
-    # --------------------------------------------------
+    # --------------------------------------------------------
     # FINAL SAVE
-    # --------------------------------------------------
+    # --------------------------------------------------------
 
-    save_results(results, args.output)
+    save_results(
+        results,
+        csv_path,
+        json_path,
+    )
 
     save_metrics(
         results=results,
         metrics_path=metrics_path,
         total=total,
+        missing_decomposed_ids=missing_decomposed_ids,
+        missing_prepared_ids=missing_prepared_ids,
     )
 
-    logger.info("Обработка завершена.")
-    logger.info("Результаты: %s", args.output)
+    logger.info("Классификация завершена.")
+    logger.info("Результаты CSV: %s", csv_path)
+    logger.info("Результаты JSON: %s", json_path)
     logger.info("Метрики: %s", metrics_path)
 
 
@@ -524,11 +1044,14 @@ if __name__ == "__main__":
     main()
 
 
+# ============================================================
+# EXAMPLE
+# ============================================================
 
 # python evaluate.py \
-#     --input /path/to/dataset.csv \
-#     --criteria-file data/criteria.json \
-#     --output data/evaluation_results.csv \
+#     --decomposed decomp_dialog/pool_1_decomposed.json \
+#     --prepared predicts/pool_1_prepared.json \
+#     --output data/classification_results.csv \
 #     --workers 5 \
 #     --retries 2 \
 #     --save-every 10
