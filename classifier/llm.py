@@ -80,7 +80,8 @@ class GigaChatClient:
             "top_p": self.top_p,
             "max_tokens": MAX_TOKENS,
             "profanity_check": False,
-            "safety_check": False
+            "safety_check": False,
+            "reasoning_effort": "medium"
         }
 
         headers = {
