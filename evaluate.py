@@ -362,15 +362,18 @@ def process_record(
     """Классифицирует один диалог и сравнивает его с эталоном."""
 
     output = {
-        "id": record_id,
-        "dialogue": "",
-        "messages_count": 0,
-        "criteria_count": 0,
-        "golden": [],
-        "classification": [],
-        "status": "failed",
-        "failed_stage": "",
-        "error": "",
+    "id": record_id,
+    "dialogue": "",
+    "messages_count": 0,
+    "criteria_count": 0,
+    "golden": [],
+    "classification": [],
+    "exact_match": None,
+    "matched_criteria": [],
+    "mismatched_criteria": [],
+    "status": "failed",
+    "failed_stage": "",
+    "error": "",
     }
 
     # --------------------------------------------------------
@@ -429,7 +432,7 @@ def process_record(
         return output
 
     # --------------------------------------------------------
-    # STAGE 3: GOLDEN VALIDATION
+    # STAGE 3: GOLDEN VALIDATION + EXACT MATCH
     # --------------------------------------------------------
 
     try:
@@ -439,7 +442,7 @@ def process_record(
         }
 
         predicted_by_name = {
-            item["name"]: item["answer"]
+            item["name"]: str(item["answer"])
             for item in output["classification"]
         }
 
@@ -448,6 +451,24 @@ def process_record(
                 "Наборы критериев в предсказаниях "
                 "и эталонной разметке не совпадают."
             )
+
+        matched_criteria = []
+        mismatched_criteria = []
+
+        for name, golden_answer in golden_by_name.items():
+            predicted_answer = predicted_by_name[name]
+
+            if golden_answer == predicted_answer:
+                matched_criteria.append(name)
+            else:
+                mismatched_criteria.append(name)
+
+        # Полное совпадение всех критериев диалога.
+        exact_match = len(mismatched_criteria) == 0
+
+        output["exact_match"] = exact_match
+        output["matched_criteria"] = matched_criteria
+        output["mismatched_criteria"] = mismatched_criteria
 
     except Exception as error:
         output["failed_stage"] = "evaluation"
@@ -523,6 +544,43 @@ def calculate_metrics(
         for item in results.values()
         if item["status"] == "failed"
     ]
+    # --------------------------------------------------------
+    # EXACT MATCH ACCURACY
+    # --------------------------------------------------------
+
+    matched_dialogs = sum(
+        1
+        for item in completed
+        if item["exact_match"] is True
+    )
+
+    mismatched_dialogs = sum(
+        1
+        for item in completed
+        if item["exact_match"] is False
+    )
+
+    evaluated_dialogs = len(completed)
+
+    exact_match_accuracy = (
+        matched_dialogs / evaluated_dialogs
+        if evaluated_dialogs
+        else 0.0
+    )
+
+    exact_match = {
+        "matched_dialogs": matched_dialogs,
+        "mismatched_dialogs": mismatched_dialogs,
+        "total_dialogs": evaluated_dialogs,
+        "accuracy": round(exact_match_accuracy, 4),
+        "accuracy_percent": round(
+            exact_match_accuracy * 100,
+            2,
+        ),
+    }
+
+
+
 
     # --------------------------------------------------------
     # METRICS BY CRITERION
@@ -648,6 +706,7 @@ def calculate_metrics(
             "micro": micro,
             "macro": macro,
             "per_criterion": per_criterion,
+            "exact_match": exact_match,
         },
     }
 
@@ -718,6 +777,15 @@ def save_results(
             "status": item["status"],
             "failed_stage": item["failed_stage"],
             "error": item["error"],
+            "exact_match": item["exact_match"],
+            "matched_criteria": json.dumps(
+                item["matched_criteria"],
+                ensure_ascii=False,
+            ),
+            "mismatched_criteria": json.dumps(
+                item["mismatched_criteria"],
+                ensure_ascii=False,
+            ),
         })
 
     csv_path.parent.mkdir(parents=True, exist_ok=True)
@@ -769,6 +837,17 @@ def save_metrics(
         metrics["classification"]["micro"]["f1"],
         metrics["classification"]["micro"]["precision"],
         metrics["classification"]["micro"]["recall"],
+    )
+
+    exact_match = metrics["classification"]["exact_match"]
+
+    logger.info(
+        "Exact Match Accuracy=%.2f%% | "
+        "Matched=%d | Mismatched=%d | Total=%d",
+        exact_match["accuracy_percent"],
+        exact_match["matched_dialogs"],
+        exact_match["mismatched_dialogs"],
+        exact_match["total_dialogs"],
     )
 
 
@@ -979,6 +1058,7 @@ def main():
                     "Необработанная ошибка для id=%s",
                     record_id,
                 )
+                
 
                 result = {
                     "id": record_id,
@@ -990,6 +1070,9 @@ def main():
                     "status": "failed",
                     "failed_stage": "pipeline",
                     "error": repr(error),
+                    "exact_match": None,
+                    "matched_criteria": [],
+                    "mismatched_criteria": [],
                 }
 
             results[index] = result
