@@ -463,6 +463,7 @@ def process_record(
 # METRICS
 # ============================================================
 
+
 def calculate_binary_metrics(
     tp: int,
     fp: int,
@@ -470,6 +471,10 @@ def calculate_binary_metrics(
     tn: int,
 ) -> dict[str, Any]:
     """Рассчитывает метрики бинарной классификации."""
+
+    correct = tp + tn
+    incorrect = fp + fn
+    total = correct + incorrect
 
     precision = tp / (tp + fp) if tp + fp else 0.0
     recall = tp / (tp + fn) if tp + fn else 0.0
@@ -480,25 +485,22 @@ def calculate_binary_metrics(
         else 0.0
     )
 
-    total = tp + fp + fn + tn
-
-    accuracy = (
-        (tp + tn) / total
-        if total
-        else 0.0
-    )
+    accuracy = correct / total if total else 0.0
 
     return {
         "TP": tp,
         "FP": fp,
         "FN": fn,
         "TN": tn,
+        "correct": correct,
+        "incorrect": incorrect,
+        "total": total,
+        "accuracy": round(accuracy, 4),
+        "accuracy_percent": round(accuracy * 100, 2),
         "precision": round(precision, 4),
         "recall": round(recall, 4),
         "f1": round(f1, 4),
-        "accuracy": round(accuracy, 4),
         "support": tp + fn,
-        "total": total,
     }
 
 
